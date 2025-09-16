@@ -2,12 +2,16 @@ import subprocess
 from faster_whisper import WhisperModel
 import sys
 from pathlib import Path
+import sounddevice as sd
+import numpy as np
+import wave
+from datetime import datetime
 
 # ----------------------------
 # CONFIG
 # ----------------------------
 WHISPER_MODEL_SIZE = "small"   # "tiny", "base", "small", "medium", "large-v2"
-OLLAMA_MODEL = "mistral"       # Change to the LLM you’ve pulled with Ollama
+OLLAMA_MODEL = "mistral"       # Mistral has a 32K context window
 NOTES_FILE = "notes.md"
 TRANSCRIPT_FILE = "transcript.txt"
 # ----------------------------
@@ -26,23 +30,89 @@ def transcribe_audio(audio_file: str) -> str:
     return transcript
 
 
-def summarize_with_ollama(transcript: str) -> str:
-    """Send transcript to Ollama for summarization."""
+def record_and_transcribe_mic(output_wav: str) -> str:
+    """Record from microphone, save to WAV, and transcribe in near real-time."""
+    samplerate = 16000
+    channels = 1
+    chunk_duration = 2  # seconds per chunk
+    chunk_size = int(samplerate * chunk_duration)
+    print("[INFO] Recording from microphone. Press Ctrl+C to stop.")
+    frames = []
+    model = WhisperModel(WHISPER_MODEL_SIZE)
+    transcript_chunks = []
+    try:
+        with sd.InputStream(samplerate=samplerate, channels=channels, dtype='int16') as stream:
+            while True:
+                data, _ = stream.read(chunk_size)
+                frames.append(data)
+                # Save chunk to temp WAV
+                temp_wav = "temp_chunk.wav"
+                chunk_audio = np.array(data, dtype='int16')
+                with wave.open(temp_wav, 'wb') as wf:
+                    wf.setnchannels(channels)
+                    wf.setsampwidth(2)
+                    wf.setframerate(samplerate)
+                    wf.writeframes(chunk_audio.tobytes())
+                # Transcribe chunk
+                segments, info = model.transcribe(temp_wav)
+                chunk_text = " ".join([segment.text for segment in segments])
+                if chunk_text.strip():
+                    print(f"[REAL-TIME] {chunk_text}")
+                    transcript_chunks.append(chunk_text)
+    except KeyboardInterrupt:
+        print("[INFO] Recording stopped.")
+
+    # Save full audio
+    audio = np.concatenate(frames, axis=0)
+    with wave.open(output_wav, 'wb') as wf:
+        wf.setnchannels(channels)
+        wf.setsampwidth(2)
+        wf.setframerate(samplerate)
+        wf.writeframes(audio.tobytes())
+    print(f"[INFO] Audio saved to {output_wav}")
+
+    # Combine all transcript chunks
+    transcript = " ".join(transcript_chunks)
+    return transcript
+
+
+def summarize_with_ollama(transcript: str, context_window: int = 32000) -> str:
+    """Send transcript to Ollama for summarization, handling long transcripts in chunks."""
     print(f"[INFO] Summarizing with Ollama model: {OLLAMA_MODEL}")
 
-    # Prepare prompt
-    prompt = f"Summarize the following lecture transcript into clear, structured study notes with bullet points:\n\n{transcript}"
+    # Split transcript into chunks that fit the context window
+    # context_window is in tokens, but we approximate with characters (1 token ≈ 4 chars)
+    max_chars = context_window * 4
+    chunks = [transcript[i:i+max_chars] for i in range(0, len(transcript), max_chars)]
+    chunk_summaries = []
 
-    # Run ollama via CLI
+    for idx, chunk in enumerate(chunks):
+        print(f"[INFO] Summarizing chunk {idx+1}/{len(chunks)}")
+        prompt = f"Summarize the following lecture transcript into clear, structured study notes with bullet points:\n\n{chunk}"
+        result = subprocess.run(
+            ["ollama", "run", OLLAMA_MODEL],
+            input=prompt.encode("utf-8"),
+            capture_output=True
+        )
+        if result.returncode != 0:
+            raise RuntimeError(f"Ollama failed: {result.stderr.decode()}")
+        chunk_summary = result.stdout.decode("utf-8")
+        chunk_summaries.append(chunk_summary)
+
+    if len(chunk_summaries) == 1:
+        return chunk_summaries[0]
+
+    # Final summary from all chunk summaries
+    print("[INFO] Generating final summary from chunk summaries...")
+    all_summaries = "\n\n".join(chunk_summaries)
+    final_prompt = f"Combine and further summarize the following study note summaries into a single, clear, structured set of study notes with bullet points:\n\n{all_summaries}"
     result = subprocess.run(
         ["ollama", "run", OLLAMA_MODEL],
-        input=prompt.encode("utf-8"),
+        input=final_prompt.encode("utf-8"),
         capture_output=True
     )
-
     if result.returncode != 0:
         raise RuntimeError(f"Ollama failed: {result.stderr.decode()}")
-
     return result.stdout.decode("utf-8")
 
 
@@ -57,27 +127,44 @@ def save_output(transcript: str, summary: str, output_path: str):
 
 
 def main():
+    # Args: [audio_file1] [audio_file2] ... [name]
+    output_base = Path(OUTPUT_DIR)
+    output_base.mkdir(exist_ok=True)
+
     if len(sys.argv) < 2:
-        print("Usage: python app.py <audiofile>")
-        sys.exit(1)
+        # Mic mode default
+        # Optional name arg
+        if len(sys.argv) == 1:
+            name = datetime.now().strftime('%Y%m%d_%H%M%S')
+        else:
+            name = sys.argv[1]
+        output_dir = output_base / name
+        output_dir.mkdir(exist_ok=True)
+        wav_path = output_dir / f"{name}.wav"
+        transcript = record_and_transcribe_mic(str(wav_path))
+        summary = summarize_with_ollama(transcript)
+        notes_path = output_dir / NOTES_FILE
+        save_output(transcript, summary, str(notes_path))
+        print(f"[DONE] Transcript and notes saved to {notes_path}")
+        return
 
-    audio_file = sys.argv[1]
-    if not Path(audio_file).exists():
-        print(f"Error: file not found: {audio_file}")
-        sys.exit(1)
+    # File mode: support multiple files
+    audio_files = sys.argv[1:]
+    for audio_file in audio_files:
+        if not Path(audio_file).exists():
+            print(f"Error: file not found: {audio_file}")
+            continue
+        audio_stem = Path(audio_file).stem
+        output_dir = output_base / audio_stem
+        output_dir.mkdir(exist_ok=True)
 
-    # Create output directory named after audio file (without extension)
-    audio_stem = Path(audio_file).stem
-    output_dir = Path(audio_stem)
-    output_dir.mkdir(exist_ok=True)
+        transcript = transcribe_audio(audio_file)
+        summary = summarize_with_ollama(transcript)
 
-    transcript = transcribe_audio(audio_file)
-    summary = summarize_with_ollama(transcript)
+        notes_path = output_dir / NOTES_FILE
+        save_output(transcript, summary, str(notes_path))
 
-    notes_path = output_dir / NOTES_FILE
-    save_output(transcript, summary, str(notes_path))
-
-    print(f"[DONE] Transcript and notes saved to {notes_path}")
+        print(f"[DONE] Transcript and notes saved to {notes_path}")
 
 
 if __name__ == "__main__":
