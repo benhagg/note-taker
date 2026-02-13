@@ -1,6 +1,7 @@
 import subprocess
 from faster_whisper import WhisperModel
 import sys
+import argparse
 from pathlib import Path
 import sounddevice as sd
 import numpy as np
@@ -76,19 +77,27 @@ def record_and_transcribe_mic(output_wav: str) -> str:
     return transcript
 
 
-def summarize_with_ollama(transcript: str, context_window: int = 32000) -> str:
+def summarize_with_ollama(transcript: str, description: str, context_window: int = 32000) -> str:
     """Send transcript to Ollama for summarization, handling long transcripts in chunks."""
     print(f"[INFO] Summarizing with Ollama model: {OLLAMA_MODEL}")
 
     # Split transcript into chunks that fit the context window
-    # context_window is in tokens, but we approximate with characters (1 token ≈ 4 chars)
+    # context_window is in tokens, but we approximate with characters assuming 1 token ≈ 4 chars
     max_chars = context_window * 4
     chunks = [transcript[i:i+max_chars] for i in range(0, len(transcript), max_chars)]
     chunk_summaries = []
 
     for idx, chunk in enumerate(chunks):
         print(f"[INFO] Summarizing chunk {idx+1}/{len(chunks)}")
-        prompt = f"Summarize the following lecture transcript into clear, structured study notes with bullet points:\n\n{chunk}"
+        prompt = (
+            "Summarize the following transcript into clear, structured study notes with bullet points. "
+            "For each main topic, provide specific details, definitions, and examples. "
+            "Compare related ideas, listing their key characteristics and differences. "
+            "Highlight important terms and provide concise explanations. "
+            "Make each bullet point as specific and informative as possible while keeping it concise. "
+            f"Keep the summary focused on this class description: {description}\n\n"
+            f"{chunk}"
+        )
         result = subprocess.run(
             ["ollama", "run", OLLAMA_MODEL],
             input=prompt.encode("utf-8"),
@@ -105,7 +114,15 @@ def summarize_with_ollama(transcript: str, context_window: int = 32000) -> str:
     # Final summary from all chunk summaries
     print("[INFO] Generating final summary from chunk summaries...")
     all_summaries = "\n\n".join(chunk_summaries)
-    final_prompt = f"Combine and further summarize the following study note summaries into a single, clear, structured set of study notes with bullet points:\n\n{all_summaries}"
+    final_prompt = (
+        "Combine and further summarize the following study note summaries into a single, clear, structured set of study notes with bullet points. "
+        "For each main topic, provide specific details, definitions, and examples. "
+        "If models, methods, or concepts are discussed, compare and contrast them directly, listing their key characteristics and differences. "
+        "Highlight important terms and provide concise explanations. "
+        "Make each bullet point as specific and informative as possible while keeping it concise. "
+        f"Keep the summary focused on this class description: {description}\n\n"
+        f"{all_summaries}"
+    )
     result = subprocess.run(
         ["ollama", "run", OLLAMA_MODEL],
         input=final_prompt.encode("utf-8"),
@@ -131,26 +148,37 @@ def main():
     output_base = Path(OUTPUT_DIR)
     output_base.mkdir(exist_ok=True)
 
-    if len(sys.argv) < 2:
+    parser = argparse.ArgumentParser(description="Transcribe and summarize audio into study notes.")
+    parser.add_argument("-d", "--description", help="Short class description to focus the summary.")
+    parser.add_argument("audio_files", nargs="*", help="Audio file paths (omit for mic mode).")
+    parser.add_argument("-n", "--name", help="Output name for mic mode (default: timestamp).")
+    args = parser.parse_args()
+
+    description = args.description
+    if not description:
+        description = input("Enter a short class description to guide the summary: ").strip()
+        if not description:
+            description = "General class notes"
+
+    if len(args.audio_files) == 0:
         # Mic mode default
         # Optional name arg
-        if len(sys.argv) == 1:
-            name = datetime.now().strftime('%Y%m%d_%H%M%S')
+        if args.name:
+            name = args.name
         else:
-            name = sys.argv[1]
+            name = datetime.now().strftime('%Y%m%d_%H%M%S')
         output_dir = output_base / name
         output_dir.mkdir(exist_ok=True)
         wav_path = output_dir / f"{name}.wav"
         transcript = record_and_transcribe_mic(str(wav_path))
-        summary = summarize_with_ollama(transcript)
+        summary = summarize_with_ollama(transcript, description)
         notes_path = output_dir / NOTES_FILE
         save_output(transcript, summary, str(notes_path))
         print(f"[DONE] Transcript and notes saved to {notes_path}")
         return
 
     # File mode: support multiple files
-    audio_files = sys.argv[1:]
-    for audio_file in audio_files:
+    for audio_file in args.audio_files:
         if not Path(audio_file).exists():
             print(f"Error: file not found: {audio_file}")
             continue
@@ -159,7 +187,7 @@ def main():
         output_dir.mkdir(exist_ok=True)
 
         transcript = transcribe_audio(audio_file)
-        summary = summarize_with_ollama(transcript)
+        summary = summarize_with_ollama(transcript, description)
 
         notes_path = output_dir / NOTES_FILE
         save_output(transcript, summary, str(notes_path))
