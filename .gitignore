@@ -1,8 +1,7 @@
-output/
 .venv/
 __pycache__/
 *.pyc
 .DS_Store
 .vscode/
-recordings/
+completed-recordings/
 undone-recordings/
