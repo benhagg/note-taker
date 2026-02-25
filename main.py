@@ -182,10 +182,25 @@ def main():
     args = parser.parse_args()
 
     description = args.description
-    if not description:
-        description = input("Enter a short class description to guide the summary: ").strip()
+    # If we're running in fill-existing mode, don't prompt for a description — use empty string if not provided.
+    if args.fill_existing:
         if not description:
-            description = "General class notes"
+            description = ""
+    else:
+        if not description:
+            description = input("Enter a short class description to guide the summary: ").strip()
+            if not description:
+                description = "General class notes"
+
+    # Option: scan existing output folders and fill missing Notes
+    if args.fill_existing:
+        scan_dir = Path(args.scan_path) if args.scan_path else Path(OUTPUT_DIR)
+        if not scan_dir.exists():
+            print(f"Error: scan path not found: {scan_dir}")
+            return
+        print(f"[INFO] Scanning {scan_dir} for existing note files to fill Notes section...")
+        fill_notes_for_existing_outputs(scan_dir)
+        return
 
     if len(args.audio_files) == 0:
         # Mic mode default
@@ -203,16 +218,6 @@ def main():
         notes_path = output_dir / NOTES_FILE
         save_output(transcript, summary, notes, str(notes_path))
         print(f"[DONE] Transcript and notes saved to {notes_path}")
-        return
-
-    # Option: scan existing output folders and fill missing Notes
-    if args.fill_existing:
-        scan_dir = Path(args.scan_path) if args.scan_path else Path(OUTPUT_DIR)
-        if not scan_dir.exists():
-            print(f"Error: scan path not found: {scan_dir}")
-            return
-        print(f"[INFO] Scanning {scan_dir} for existing note files to fill Notes section...")
-        fill_notes_for_existing_outputs(scan_dir)
         return
 
     # File mode: support multiple files
